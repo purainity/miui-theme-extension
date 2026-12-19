@@ -1,4 +1,4 @@
-package me.purainity.miuithemeextension.hook
+package me.purainity.miuithemeextension.hook.core
 
 import me.purainity.miuithemeextension.config.ModuleConfig
 import me.purainity.miuithemeextension.config.ResourceKind
@@ -6,22 +6,22 @@ import me.purainity.miuithemeextension.config.ResourcePolicy
 import java.lang.ref.WeakReference
 
 /**
- * 已改写对象的回滚日志（8.6.1）：记录模块主动改写过的宿主对象，并在对应开关关闭时恢复其原始值
- * 主题壁纸会复用详情页与 feed 的内存对象，仅停止 Hook 不能撤销已写入的“已购买/免费”状态
- * 因此记录必须按对象身份去重、仅首次捕获原值，且不能阻止宿主回收对象
+ * 已改写宿主对象的回滚日志（8.7）：
+ * 主题壁纸会复用详情页与推荐流内存模型，仅停止 Hook 无法撤回已经写入的“已购买/免费”字段。
+ * 本类按对象身份弱引用记录首次改写前的原状，在对应开关关闭时立刻恢复原值且不妨碍 GC 回收。
  */
 class ReversibleMutationJournal(private val onError: (Throwable) -> Unit = {}) {
     private data class Entry(
         val target: WeakReference<Any>,
         val productId: String,
         val kind: ResourceKind,
-        val restore: (Any) -> Unit
+        val restore: (Any) -> Unit,
     )
 
     private val tracked = WeakIdentityMap<Unit>()
     private val entries = ArrayList<Entry>()
 
-    /** 首次改写同一对象时记录原状（按对象身份去重）；重复改写不可覆盖最初的原状 */
+    /** 首次改写对象时登记还原动作；同一对象重复记录直接跳过以保留最初原值 */
     @Synchronized
     fun record(target: Any, productId: String, kind: ResourceKind, restore: (Any) -> Unit): Boolean {
         if (tracked[target] != null) return false
@@ -30,7 +30,7 @@ class ReversibleMutationJournal(private val onError: (Throwable) -> Unit = {}) {
         return true
     }
 
-    /** 恢复已不再被当前配置允许改写的对象，并清理已被宿主回收的记录 */
+    /** 还原当前配置不再允许解锁的对象，同时清理已被回收的条目 */
     @Synchronized
     fun restoreDisabled(config: ModuleConfig) {
         val iterator = entries.iterator()

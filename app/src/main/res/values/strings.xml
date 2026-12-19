@@ -6,8 +6,10 @@
     <!-- 配置界面：激活状态卡 -->
     <string name="inactive">模块未激活</string>
     <string name="active">模块已激活</string>
+    <string name="framework_not_ready">系统框架未就绪</string>
     <string name="inactive_hint">请先在 LSPosed 中启用模块并勾选作用域，再重启手机</string>
     <string name="active_hint">首次启用需重启手机，此后开关修改即时生效</string>
+    <string name="framework_not_ready_hint">请确认已在 LSPosed 中勾选“系统框架 (android)”作用域并重启手机</string>
 
     <!-- 配置界面：版本信息卡 -->
     <string name="module_version">模块版本</string>

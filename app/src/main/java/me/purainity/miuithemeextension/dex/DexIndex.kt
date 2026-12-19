@@ -3,37 +3,50 @@ package me.purainity.miuithemeextension.dex
 import java.io.File
 import java.util.zip.ZipFile
 
-/** 最小化只读 DEX 索引（8.4 混淆对抗），将 const-string 指令关联到其所属方法 */
+/**
+ * 纯 Kotlin 只读 DEX 解析器（8.4）：
+ * 解析 string / type / proto / field / method / class 表，将每个方法字节码中的
+ * const-string / const-string/jumbo 指令引用的字符串常量关联回所属方法，用于按特征定位混淆目标。
+ */
 class DexIndex(private val bytes: ByteArray) {
-    /** 方法引用：所属类、名称、参数与返回类型描述符、访问标志与方法体内命中的字符串常量 */
-    data class MethodRef(val owner: String, val name: String, val parameters: List<String>, val returns: String,
-                         val access: Int, val strings: Set<String>) {
-        val isStatic get() = access and 8 != 0
+    /** 单个方法的只读索引记录：所属类描述符、方法名、参数与返回类型、访问标志及方法体字符串集合 */
+    data class MethodRef(
+        val owner: String,
+        val name: String,
+        val parameters: List<String>,
+        val returns: String,
+        val access: Int,
+        val strings: Set<String>,
+    ) {
+        val isStatic: Boolean get() = (access and 0x8) != 0
     }
-    // 校验 [offset, offset+size) 不越过文件末尾
-    private fun range(offset: Int, size: Int) {
+
+    private fun checkRange(offset: Int, size: Int) {
         require(offset >= 0 && size >= 0 && offset.toLong() + size <= bytes.size) { "DEX bounds" }
     }
-    // 读取单字节无符号数
-    private fun u1(offset: Int): Int { range(offset, 1); return bytes[offset].toInt() and 255 }
-    // 读取两字节小端无符号数
+
+    private fun u1(offset: Int): Int {
+        checkRange(offset, 1)
+        return bytes[offset].toInt() and 0xFF
+    }
+
     private fun u2(offset: Int): Int = u1(offset) or (u1(offset + 1) shl 8)
-    // 读取四字节小端无符号数，超出 Int 表示范围视为文件损坏
+
     private fun u4(offset: Int): Int {
-        range(offset, 4)
+        checkRange(offset, 4)
         val value = u2(offset).toLong() or (u2(offset + 2).toLong() shl 16)
         require(value <= Int.MAX_VALUE) { "DEX integer overflow" }
         return value.toInt()
     }
-    /** 顺序读取游标：从构造偏移起逐字节消费 ULEB128 编码 */
-    private inner class Reader(var offset: Int) {
-        // 逐字节组装 ULEB128，至多五组
-        fun leb(): Int {
+
+    /** 顺序游标，用于逐字节解码 ULEB128 变长无符号整数 */
+    private inner class Cursor(var offset: Int) {
+        fun uleb128(): Int {
             var result = 0L
             for (shift in 0..28 step 7) {
-                val value = u1(offset++)
-                result = result or ((value and 127).toLong() shl shift)
-                if (value and 128 == 0) {
+                val byte = u1(offset++)
+                result = result or ((byte and 0x7F).toLong() shl shift)
+                if ((byte and 0x80) == 0) {
                     require(result <= Int.MAX_VALUE)
                     return result.toInt()
                 }
@@ -41,167 +54,209 @@ class DexIndex(private val bytes: ByteArray) {
             error("Invalid ULEB128")
         }
     }
-    /** 解析 DEX，返回类名以 [prefix] 开头的类的全部方法引用 */
-    fun methods(prefix: String): List<MethodRef> {
-        range(0, 112)
-        // 校验魔数、字节序标志、头部大小与文件长度
-        require(bytes.copyOfRange(0, 4).contentEquals(byteArrayOf(100, 101, 120, 10))) { "Not DEX" }
-        require(u4(40) == 0x12345678 && u4(36) == 112 && u4(32) == bytes.size) { "Unsupported DEX header" }
-        // 读取某张索引表的数量与偏移，并按表项宽度校验范围
-        fun table(countOffset: Int, width: Int): Pair<Int, Int> {
+
+    /** 解析 DEX 并返回类描述符以 [classPrefix] 开头的全部已实现方法 */
+    fun methods(classPrefix: String): List<MethodRef> {
+        checkRange(0, HEADER_SIZE)
+        // 校验魔数 "dex\n"、字节序标记、头大小与文件总长
+        require(bytes.copyOfRange(0, 4).contentEquals(DEX_MAGIC)) { "Not DEX" }
+        require(u4(40) == ENDIAN_CONSTANT && u4(36) == HEADER_SIZE && u4(32) == bytes.size) {
+            "Unsupported DEX header"
+        }
+
+        fun table(countOffset: Int, entryWidth: Int): Pair<Int, Int> {
             val count = u4(countOffset)
             val offset = u4(countOffset + 4)
-            require(count <= bytes.size / width)
-            range(offset, count * width)
+            require(count <= bytes.size / entryWidth)
+            checkRange(offset, count * entryWidth)
             return count to offset
         }
-        // 解码整个字符串池：MUTF-8 只出现 1–3 字节序列，增补字符以代理对形式呈现
+
         val (stringCount, stringOffset) = table(56, 4)
-        val strings = Array(stringCount) { index ->
-            val reader = Reader(u4(stringOffset + index * 4))
-            val length = reader.leb()
-            require(length <= bytes.size)
-            val text = StringBuilder(length)
-            while (true) {
-                val ch = u1(reader.offset++)
-                if (ch == 0) break
-                text.append(when {
-                    ch and 128 == 0 -> ch.toChar()
-                    ch and 224 == 192 -> {
-                        val next = u1(reader.offset++); require(next and 192 == 128)
-                        (((ch and 31) shl 6) or (next and 63)).toChar()
-                    }
-                    ch and 240 == 224 -> {
-                        val second = u1(reader.offset++); val third = u1(reader.offset++)
-                        require(second and 192 == 128 && third and 192 == 128)
-                        (((ch and 15) shl 12) or ((second and 63) shl 6) or (third and 63)).toChar()
-                    }
-                    else -> error("Invalid modified UTF-8")
-                })
-                require(text.length <= length)
-            }
-            require(text.length == length)
-            text.toString()
-        }
-        // 类型表是字符串池的一层间接引用
+        val strings = Array(stringCount) { index -> decodeMutf8(u4(stringOffset + index * 4)) }
+
         val (typeCount, typeOffset) = table(64, 4)
-        val types = Array(typeCount) { strings[u4(typeOffset + it * 4)] }
+        val types = Array(typeCount) { index -> strings[u4(typeOffset + index * 4)] }
+
         val (protoCount, protoOffset) = table(72, 12)
         val (fieldCount, _) = table(80, 8)
         val (methodCount, methodOffset) = table(88, 8)
         val (classCount, classOffset) = table(96, 32)
-        val output = ArrayList<MethodRef>()
-        // 类定义表每项 32 字节；只处理命中前缀的类，无类数据（引用类）直接跳过
-        for (index in 0 until classCount) {
-            val classDef = classOffset + index * 32
+
+        val result = ArrayList<MethodRef>()
+        for (i in 0 until classCount) {
+            val classDef = classOffset + i * 32
             val owner = types[u4(classDef)]
-            if (!owner.startsWith(prefix)) continue
-            val dataOffset = u4(classDef + 24)
-            if (dataOffset == 0) continue
-            val reader = Reader(dataOffset)
-            // 类数据头的四个 ULEB128：静态字段数、实例字段数、直接方法数、虚方法数
-            val staticFields = reader.leb(); val instanceFields = reader.leb()
-            val directMethods = reader.leb(); val virtualMethods = reader.leb()
-            require(staticFields.toLong() + instanceFields <= fieldCount && directMethods.toLong() + virtualMethods <= methodCount)
-            // 跳过全部字段编码，其后即方法表
-            repeat(staticFields + instanceFields) { reader.leb(); reader.leb() }
-            // 直接方法与虚方法各自独立差分编码，索引在前一项基础上累加
-            for (count in listOf(directMethods, virtualMethods)) {
+            if (!owner.startsWith(classPrefix)) continue
+            val classDataOffset = u4(classDef + 24)
+            if (classDataOffset == 0) continue
+
+            val cursor = Cursor(classDataOffset)
+            val staticFields = cursor.uleb128()
+            val instanceFields = cursor.uleb128()
+            val directMethods = cursor.uleb128()
+            val virtualMethods = cursor.uleb128()
+            require(staticFields.toLong() + instanceFields <= fieldCount)
+            require(directMethods.toLong() + virtualMethods <= methodCount)
+
+            // 跳过静态与实例字段区（每项含 field_idx_diff 与 access_flags）
+            repeat(staticFields + instanceFields) {
+                cursor.uleb128()
+                cursor.uleb128()
+            }
+
+            // 直接方法与虚方法各自从 0 开始差分编码 method_idx
+            for (count in intArrayOf(directMethods, virtualMethods)) {
                 var methodIndex = 0
                 repeat(count) {
-                    val delta = reader.leb()
+                    val delta = cursor.uleb128()
                     require(delta.toLong() + methodIndex < methodCount)
                     methodIndex += delta
-                    val access = reader.leb(); val code = reader.leb()
-                    if (code != 0) {
+                    val access = cursor.uleb128()
+                    val codeOffset = cursor.uleb128()
+                    if (codeOffset != 0) {
                         val methodId = methodOffset + methodIndex * 8
                         require(types[u2(methodId)] == owner)
-                        val protoIndex = u2(methodId + 2); require(protoIndex < protoCount)
-                        // 方法原型表项：返回类型 + 参数类型列表（空参列表偏移为 0）
+                        val protoIndex = u2(methodId + 2)
+                        require(protoIndex < protoCount)
                         val proto = protoOffset + protoIndex * 12
                         val paramsOffset = u4(proto + 8)
-                        val params = if (paramsOffset == 0) emptyList() else {
-                            val size = u4(paramsOffset); require(size <= bytes.size / 2)
-                            range(paramsOffset + 4, size * 2)
-                            List(size) { types[u2(paramsOffset + 4 + it * 2)] }
+                        val params = if (paramsOffset == 0) {
+                            emptyList()
+                        } else {
+                            val size = u4(paramsOffset)
+                            require(size <= bytes.size / 2)
+                            checkRange(paramsOffset + 4, size * 2)
+                            List(size) { idx -> types[u2(paramsOffset + 4 + idx * 2)] }
                         }
-                        output += MethodRef(owner, strings[u4(methodId + 4)], params, types[u4(proto + 4)], access,
-                            codeStrings(code, strings))
+                        result += MethodRef(
+                            owner = owner,
+                            name = strings[u4(methodId + 4)],
+                            parameters = params,
+                            returns = types[u4(proto + 4)],
+                            access = access,
+                            strings = extractCodeStrings(codeOffset, strings),
+                        )
                     }
                 }
             }
         }
-        return output
+        return result
     }
-    /** 扫描方法字节码，收集全部 const-string 指令引用的字符串 */
-    private fun codeStrings(code: Int, strings: Array<String>): Set<String> {
-        range(code, 16)
-        val units = u4(code + 12)
+
+    /** 按 DEX Modified UTF-8 规则解码单个字符串池条目 */
+    private fun decodeMutf8(offset: Int): String {
+        val cursor = Cursor(offset)
+        val utf16Length = cursor.uleb128()
+        require(utf16Length <= bytes.size)
+        val builder = StringBuilder(utf16Length)
+        while (true) {
+            val first = u1(cursor.offset++)
+            if (first == 0) break
+            builder.append(
+                when {
+                    (first and 0x80) == 0 -> first.toChar()
+                    (first and 0xE0) == 0xC0 -> {
+                        val second = u1(cursor.offset++)
+                        require((second and 0xC0) == 0x80)
+                        (((first and 0x1F) shl 6) or (second and 0x3F)).toChar()
+                    }
+                    (first and 0xF0) == 0xE0 -> {
+                        val second = u1(cursor.offset++)
+                        val third = u1(cursor.offset++)
+                        require((second and 0xC0) == 0x80 && (third and 0xC0) == 0x80)
+                        (((first and 0x0F) shl 12) or ((second and 0x3F) shl 6) or (third and 0x3F)).toChar()
+                    }
+                    else -> error("Invalid modified UTF-8")
+                },
+            )
+            require(builder.length <= utf16Length)
+        }
+        require(builder.length == utf16Length)
+        return builder.toString()
+    }
+
+    /** 扫描方法字节码，收集 const-string（0x1a）与 const-string/jumbo（0x1b）引用的字符串 */
+    private fun extractCodeStrings(codeOffset: Int, strings: Array<String>): Set<String> {
+        checkRange(codeOffset, 16)
+        val units = u4(codeOffset + 12)
         require(units <= bytes.size / 2)
-        val start = code + 16
-        range(start, units * 2)
+        val start = codeOffset + 16
+        checkRange(start, units * 2)
+
+        fun word(relative: Int): Int {
+            require(relative in 0 until units)
+            return u2(start + relative * 2)
+        }
+
+        fun wide(relative: Int): Int {
+            require(relative >= 0 && relative + 1 < units)
+            return u4(start + relative * 2)
+        }
+
         var cursor = 0
         val found = HashSet<String>()
-        fun word(relative: Int): Int { require(relative in 0 until units); return u2(start + relative * 2) }
-        fun wide(relative: Int): Int { require(relative >= 0 && relative + 1 < units); return u4(start + relative * 2) }
-        // 按操作码宽度逐条推进，遇到 const-string（0x1a）与 const-string/jumbo（0x1b）取出引用的字符串
         while (cursor < units) {
-            val instruction = word(cursor)
-            val opcode = instruction and 255
-            if (opcode == 0x1a) found += strings[word(cursor + 1)]
-            if (opcode == 0x1b) found += strings[wide(cursor + 1)]
-            // 线性表伪指令（packed-switch 等）的宽度由表项数决定，普通指令查宽度表
-            val width = if (opcode == 0 && instruction != 0) when (instruction) {
-                0x100 -> 4L + word(cursor + 1) * 2L
-                0x200 -> 2L + word(cursor + 1) * 4L
-                0x300 -> 4L + (word(cursor + 1).toLong() * wide(cursor + 2) + 1) / 2
-                else -> error("Unknown payload")
-            } else instructionWidth(opcode).toLong()
+            val insn = word(cursor)
+            val opcode = insn and 0xFF
+            if (opcode == 0x1A) found += strings[word(cursor + 1)]
+            if (opcode == 0x1B) found += strings[wide(cursor + 1)]
+
+            // 跳过 switch / fill-array-data 伪指令 payload，普通指令查操作码宽度表
+            val width = if (opcode == 0 && insn != 0) {
+                when (insn) {
+                    0x0100 -> 4L + word(cursor + 1) * 2L
+                    0x0200 -> 2L + word(cursor + 1) * 4L
+                    0x0300 -> 4L + (word(cursor + 1).toLong() * wide(cursor + 2) + 1L) / 2L
+                    else -> error("Unknown DEX payload: $insn")
+                }
+            } else {
+                instructionWidth(opcode).toLong()
+            }
             require(width > 0 && cursor.toLong() + width <= units) { "DEX instruction bounds" }
             cursor += width.toInt()
         }
         return found
     }
-    // 操作码宽度表，宽度以 16 位代码单元计
-    private fun instructionWidth(op: Int): Int = when (op) {
-        0x00, 0x01, 0x04, 0x07, in 0x0a..0x12, 0x1d, 0x1e, 0x21, 0x27, 0x28, in 0x7b..0x8f, in 0xb0..0xcf -> 1
-        0x02, 0x05, 0x08, 0x13, 0x15, 0x16, 0x19, 0x1a, 0x1c, 0x1f, 0x20, 0x22, 0x23, 0x29,
-        in 0x2d..0x3d, in 0x44..0x6d, in 0x90..0xaf, in 0xd0..0xe2, 0xfe, 0xff -> 2
-        0x03, 0x06, 0x09, 0x14, 0x17, 0x1b, in 0x24..0x26, in 0x2a..0x2c, in 0x6e..0x72, in 0x74..0x78, 0xfc, 0xfd -> 3
-        0x18 -> 5
-        0xfa, 0xfb -> 4
-        else -> error("Unsupported DEX opcode: $op")
-    }
-    companion object {
-        /** 扫描 APK（含 split）内全部 classes*.dex 并汇总方法引用（8.4），单个 dex 解析失败时交由回调处置 */
-        fun scanApk(file: File, prefix: String, onError: (String, Exception) -> Unit = { _, e -> throw e }): List<MethodRef> =
-            ZipFile(file).use { zip ->
-                zip.entries().asSequence().filter { Regex("classes[0-9]*\\.dex").matches(it.name) }.flatMap { entry ->
-                    try {
-                        // 拒绝空壳与超过 96 MiB 的异常 dex，防止畸形包拖垮内存
-                        require(entry.size in 112..96L * 1024 * 1024)
-                        val bytes = zip.getInputStream(entry).use { it.readBytes() }
-                        require(bytes.size.toLong() == entry.size)
-                        DexIndex(bytes).methods(prefix).asSequence()
-                    } catch (e: Exception) { onError(entry.name, e); emptySequence() }
-                }.toList()
-            }
-    }
-}
 
-/** 混淆方法特征识别（8.4）：按方法结构与字符串常量定位目标，不出现任何硬编码混淆名 */
-object HostDiscovery {
-    // 宿主特征类型描述符
-    private const val RESOURCE = "Lcom/android/thememanager/basemodule/resource/model/Resource;"
-    private const val RESULT = $$"Lmiui/drm/DrmManager$DrmResult;"
-    /** DRM 业务方法特征（8.4）：controller.online 包下非静态、返回 DrmResult、单参 Resource，字符串含 "check rights isLegal:" 或 theme+ThemeManagerTag+/system 组合 */
-    fun drm(method: DexIndex.MethodRef): Boolean = !method.isStatic &&
-        method.owner.startsWith("Lcom/android/thememanager/controller/online/") &&
-        method.returns == RESULT && method.parameters == listOf(RESOURCE) &&
-        (method.strings.any { it.startsWith("check rights isLegal:") } ||
-            method.strings.containsAll(setOf("theme", "ThemeManagerTag", "/system")))
-    /** 大图标应用任务特征（8.4）：非静态、参数 [Void[]]，字符串同时含 apply failed、/data/system/theme/large_icons/ 与 default_large_icon_product_id */
-    fun largeIcon(method: DexIndex.MethodRef): Boolean = !method.isStatic &&
-        method.parameters == listOf("[Ljava/lang/Void;") &&
-        method.strings.containsAll(setOf("apply failed", "/data/system/theme/large_icons/", "default_large_icon_product_id"))
+    /** Dalvik 指令宽度表（单位：16 位代码单元） */
+    private fun instructionWidth(opcode: Int): Int = when (opcode) {
+        0x00, 0x01, 0x04, 0x07, in 0x0A..0x12, 0x1D, 0x1E, 0x21, 0x27, 0x28, in 0x7B..0x8F, in 0xB0..0xCF -> 1
+        0x02, 0x05, 0x08, 0x13, 0x15, 0x16, 0x19, 0x1A, 0x1C, 0x1F, 0x20, 0x22, 0x23, 0x29,
+        in 0x2D..0x3D, in 0x44..0x6D, in 0x90..0xAF, in 0xD0..0xE2, 0xFE, 0xFF -> 2
+        0x03, 0x06, 0x09, 0x14, 0x17, 0x1B, in 0x24..0x26, in 0x2A..0x2C, in 0x6E..0x72, in 0x74..0x78, 0xFC, 0xFD -> 3
+        0xFA, 0xFB -> 4
+        0x18 -> 5
+        else -> error("Unsupported DEX opcode: $opcode")
+    }
+
+    companion object {
+        private const val HEADER_SIZE = 112
+        private const val ENDIAN_CONSTANT = 0x12345678
+        private const val MAX_DEX_BYTES = 96L * 1024 * 1024
+        private val DEX_MAGIC = byteArrayOf(100, 101, 120, 10)
+        private val DEX_ENTRY_PATTERN = Regex("classes[0-9]*\\.dex")
+
+        /** 扫描 APK（含 split）内所有 classes*.dex，单个 dex 解析异常通过回调隔离跳过 */
+        fun scanApk(
+            apkFile: File,
+            classPrefix: String,
+            onError: (String, Exception) -> Unit = { _, error -> throw error },
+        ): List<MethodRef> = ZipFile(apkFile).use { zip ->
+            zip.entries().asSequence()
+                .filter { DEX_ENTRY_PATTERN.matches(it.name) }
+                .flatMap { entry ->
+                    try {
+                        require(entry.size in HEADER_SIZE..MAX_DEX_BYTES)
+                        val data = zip.getInputStream(entry).use { it.readBytes() }
+                        require(data.size.toLong() == entry.size)
+                        DexIndex(data).methods(classPrefix).asSequence()
+                    } catch (error: Exception) {
+                        onError(entry.name, error)
+                        emptySequence()
+                    }
+                }
+                .toList()
+        }
+    }
 }

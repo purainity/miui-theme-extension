@@ -2,26 +2,24 @@
 
 ## 项目定位
 
-MIUI 主题扩展：Xposed 模块（LSPosed）+ 配置 UI，单一 APK，单模块 `:app`，包名 `me.purainity.miuithemeextension`。目标系统 MIUI 12–14 及更新的 MIUI 版本。
+MIUI 主题扩展是一个面向 MIUI 12–14 及更新 MIUI 版本的 Xposed 模块（LSPosed）与配置 UI，单 APK、单模块 `:app`，包名 `me.purainity.miuithemeextension`。
 
-技术栈：纯 Kotlin（XML Views + ViewBinding + Material 3），业务 Hook 基于 legacy Xposed API（`de.robv.android.xposed.*`，compileOnly 引入）。
+技术栈采用纯 Kotlin：UI 基于 XML Views + ViewBinding + Material Design 3，业务 Hook 基于 legacy Xposed API（`de.robv.android.xposed.*`，compileOnly 引入）。
 
-具体设计（Hook 点、开关语义、核心机制、兼容边界）一律以 `docs/MIUI主题扩展开发文档.md` 为准，本文件不重复。修改代码前先读相关章节；**修改 Hook 点 / 开关 / UI 后必须同步修改文档，保持文档-代码一致**。
-
-`docs/已有的主题破解和MIUI扩展模块对比分析报告.md` 为只读背景研究，任何情况下不得修改。
+所有具体设计（配置同步架构、Hook 点明细、开关语义、资源分类、核心机制与兼容边界）均以 `docs/MIUI主题扩展开发文档.md` 为准。改动架构、Hook 点、开关或 UI 前先核对相关章节，修改代码后必须同步更新文档。`docs/已有的主题破解和MIUI扩展模块对比分析报告.md` 为既有模块背景研究文档。
 
 ## 常用命令
 
 ```bash
 ./gradlew assembleDebug         # Debug 构建
-./gradlew assembleRelease       # Release 构建（需下方签名属性）
-./gradlew testDebugUnitTest     # 单元测试（改码后的既定验证步骤）
-./gradlew testDebugUnitTest --tests "me.purainity.miuithemeextension.PolicyTest"   # 单测试类
+./gradlew assembleRelease       # Release 构建（需配置下方签名属性）
+./gradlew testDebugUnitTest     # JVM 单元测试
+./gradlew testDebugUnitTest --tests "me.purainity.miuithemeextension.ModuleConfigTest"
 ./gradlew connectedAndroidTest  # Instrumented 测试（需连接设备或模拟器）
 ./gradlew lint                  # 静态检查
 ```
 
-Release 签名通过 Gradle 属性注入：`ANDROID_RELEASE_KEYSTORE_FILE` / `ANDROID_RELEASE_KEYSTORE_PASSWORD` / `ANDROID_RELEASE_KEY_ALIAS` / `ANDROID_RELEASE_KEY_PASSWORD`，四项齐备才启用（仓库内无 keystore 文件）。
+Release 签名通过 Gradle 属性注入（仓库不含 keystore）：`ANDROID_RELEASE_KEYSTORE_FILE`、`ANDROID_RELEASE_KEYSTORE_PASSWORD`、`ANDROID_RELEASE_KEY_ALIAS`、`ANDROID_RELEASE_KEY_PASSWORD`，四项齐备时生效。
 
 ## 项目结构
 
@@ -29,68 +27,71 @@ Release 签名通过 Gradle 属性注入：`ANDROID_RELEASE_KEYSTORE_FILE` / `AN
 miui-theme-extension/
 ├── app/src/
 │   ├── main/
-│   │   ├── java/me/purainity/miuithemeextension/     # 主包
-│   │   │   ├── MainActivity.kt                       # 配置首页：激活状态、开关列表、环境信息
+│   │   ├── java/me/purainity/miuithemeextension/
+│   │   │   ├── MainActivity.kt                       # 配置首页：激活与框架桥状态、开关列表、环境信息
 │   │   │   ├── AboutActivity.kt                      # 关于页
-│   │   │   ├── ModuleApplication.kt                  # Application，启用动态取色
+│   │   │   ├── ModuleApplication.kt                  # Application（动态取色）与 ModuleStatus
 │   │   │   ├── config/
-│   │   │   │   ├── ModuleConfig.kt                   # 全部开关定义与默认值
-│   │   │   │   ├── ConfigStore.kt                    # 配置持久化与跨进程契约
-│   │   │   │   └── ConfigProvider.kt                 # 配置跨进程同步 ContentProvider
+│   │   │   │   ├── ModuleConfig.kt                   # 开关定义、联动策略与 ResourcePolicy
+│   │   │   │   ├── ConfigBridgeContract.kt           # SettingsProvider 配置桥协议、编解码与鉴权
+│   │   │   │   ├── ConfigFileStore.kt                # system_server 私有配置文件原子读写
+│   │   │   │   └── ConfigStore.kt                    # UI 侧本地备份与配置桥同步客户端
 │   │   │   ├── dex/
-│   │   │   │   └── DexIndex.kt                       # 只读 DEX 索引，混淆对抗按特征定位方法
+│   │   │   │   ├── DexIndex.kt                       # 纯 Kotlin 只读 DEX 二进制解析器
+│   │   │   │   └── HostDiscovery.kt                  # 主题壁纸混淆目标的特征匹配与指纹缓存
 │   │   │   ├── hook/
 │   │   │   │   ├── XposedEntry.kt                    # Xposed 入口，按宿主进程分发
-│   │   │   │   ├── ThemeHooks.kt                     # 主题壁纸进程 Hook：购买态、价格、广告、大图标
-│   │   │   │   ├── WidgetHooks.kt                    # 智能助理与系统桌面的小组件 Hook
-│   │   │   │   ├── SystemHooks.kt                    # system_server 框架层 Hook：DRM 瞬时窗口
-│   │   │   │   ├── ScopedHookWindow.kt               # 瞬时 DRM 窗口，按线程授权
-│   │   │   │   ├── HostConfigClient.kt               # 宿主进程配置客户端，快照与变更通知
-│   │   │   │   ├── ReversibleMutationJournal.kt      # 已改写宿主对象的回滚日志
-│   │   │   │   ├── OwnedRightsFiles.kt               # 大图标授权占位文件
-│   │   │   │   ├── FeedBinding.kt                    # 大图标 feed 绑定方法定位
-│   │   │   │   ├── WeakIdentityMap.kt                # 身份弱引用映射
-│   │   │   │   └── HookSupport.kt                    # Hook 通用支撑与统一日志
+│   │   │   │   ├── core/                             # 通用 Hook 基础设施
+│   │   │   │   │   ├── DiagnosticLog.kt              # Xposed 诊断日志与异常去重
+│   │   │   │   │   ├── HookSupport.kt                # Hook 装配、反射工具与异常隔离
+│   │   │   │   │   ├── HostConfigClient.kt           # 应用宿主配置客户端与实时推送回调
+│   │   │   │   │   ├── ScopedHookWindow.kt           # 按线程授权的 DRM 瞬时窗口
+│   │   │   │   │   ├── ReversibleMutationJournal.kt  # 已改写宿主对象的原值回滚日志
+│   │   │   │   │   └── WeakIdentityMap.kt            # 基于对象身份的弱引用映射
+│   │   │   │   ├── system/                           # android (system_server) 宿主
+│   │   │   │   │   ├── SystemConfigBridge.kt         # system_server 配置中心与 SettingsProvider 桥
+│   │   │   │   │   └── SystemHooks.kt                # 框架层 DRM 瞬时窗口与广告开关
+│   │   │   │   ├── theme/                            # com.android.thememanager 宿主
+│   │   │   │   │   ├── ThemeHooks.kt                 # 主题壁纸进程 Hook 总装配器
+│   │   │   │   │   ├── ThemeResourceContext.kt       # 资源分类、标签、任务栈、探测保护与原值快照
+│   │   │   │   │   ├── ThemeResourceHooks.kt         # 资源购买态/价格、clone、价格控件与超级壁纸
+│   │   │   │   │   ├── ThemeAdHooks.kt               # 商店广告判定与推荐流广告卡片隐藏
+│   │   │   │   │   ├── LargeIconFeedHooks.kt         # 大图标选择器与 feed 价格归零（含 FeedBinding）
+│   │   │   │   │   ├── ThemeDrmHooks.kt              # 应用层 DRM 与大图标应用任务（DEX 扫描）
+│   │   │   │   │   └── OwnedRightsFiles.kt           # 大图标空授权占位文件与归属管理
+│   │   │   │   └── widget/                           # 智能助理与系统桌面宿主
+│   │   │   │       ├── WidgetHooks.kt                # 小组件付费解锁与角标隐藏
+│   │   │   │       └── WidgetBadgeVisibility.kt      # 普通小组件角标可见性拦截与重放
 │   │   │   └── ui/
-│   │   │       ├── SettingsRowPresenter.kt           # 设置行展示逻辑
-│   │   │       ├── EnvironmentInfo.kt                # 环境信息条目与宿主包版本快照
+│   │   │       ├── EnvironmentInfo.kt                # 环境与宿主版本信息数据源
 │   │   │       ├── EdgeToEdge.kt                     # edge-to-edge 与系统栏 inset
 │   │   │       ├── IconHider.kt                      # 桌面图标隐藏（activity-alias）
-│   │   │       └── OpenSourceProjects.kt             # 开源项目清单
-│   │   ├── assets/                                   # xposed_init，声明 Xposed 入口类名
-│   │   └── res/                                      # XML 布局、Material Symbols 风格矢量图标、M3 主题
-│   ├── test/                                         # 11 个单元测试类（JUnit 4）
-│   └── androidTest/                                  # 3 个 Instrumented 测试类（Espresso）
+│   │   │       └── OpenSourceProjects.kt             # 开源许可项目清单
+│   │   ├── assets/xposed_init                        # 声明 Xposed 入口类名
+│   │   ├── keepRules/rules.keep                      # Release R8 保留规则
+│   │   └── res/                                      # XML 布局、Material Symbols 矢量图标、M3 主题
+│   ├── test/                                         # JVM 单元测试（JUnit 4）
+│   └── androidTest/                                  # Instrumented 冒烟测试
 └── docs/
-    ├── MIUI主题扩展开发文档.md                       # 权威实现依据
-    └── 已有的主题破解和MIUI扩展模块对比分析报告.md   # 只读背景研究
+    ├── MIUI主题扩展开发文档.md                       # 权威设计与实现依据
+    └── 已有的主题破解和MIUI扩展模块对比分析报告.md   # 既有模块背景研究
 ```
 
-## 行为红线
+## 约束与红线
 
-与 `docs/MIUI主题扩展开发文档.md` 第 2 节一致，以该文档为准：
+与 `docs/MIUI主题扩展开发文档.md` 第 2 节保持一致：
 
-- 业务 Hook 只用 legacy Xposed API（`de.robv.android.xposed.*`，compileOnly 引入）
-- UI 使用 XML Views + ViewBinding + Material Design 3 控件
-- 混淆对抗使用纯 Kotlin 实现的 DEX 只读解析，不依赖任何运行时特征检索库
-- 不引入：`com.android.support` 旧支持库、携带 so 原生库的依赖
-- 禁止引入 libxposed（任何形式，含 100/101/102 Hook API 与 Service Provider）
-- 禁止经典 `XSharedPreferences` 与 New XSharedPreferences（NSP）两种配置读取方案，配置跨进程同步一律走 ContentProvider（选型依据见开发文档 2.2）
-- 禁止任何需要 root 权限的功能
-- 文案禁止出现“HyperOS”，一律表述为 MIUI
-
-## 代码与文档规范
-
-- 文档一律中文
-- 引号一律使用中文双引号“”，不使用方引号「」
-- 代码注释使用中文；单行注释末尾默认不加句号，长句之间的分隔仍允许句号；一句话不拆成多行，不是同一句话的内容可以分行书写
-- 引号、注释句号这类写作与注释风格规范只写入本文件（AGENTS.md），不进开发文档
-- Hook 点注释注明 `docs/MIUI主题扩展开发文档.md` 章节号（如 6.1 #5、8.3），其余注释一律不标注章节号；宿主与功能称谓跟文档一致（主题壁纸 / 智能助理 / 系统桌面 / system_server / 小组件）
+- UI 采用 XML Views + ViewBinding + Material Design 3 控件，不使用 DataBinding。
+- 业务 Hook 只用 legacy Xposed API（`de.robv.android.xposed.*`），禁止引入 `libxposed`（任何形式，含 100/101/102 Hook API 与 Service Provider）。
+- 禁止引入任何需要申请 root 权限的功能。
+- 混淆对抗使用纯 Kotlin 只读 DEX 解析，不引入运行时特征检索库或携带 so 原生库的依赖。
+- 配置跨进程同步走 `system_server` 配置桥（`SettingsProvider.call`），禁止使用 `XSharedPreferences` / New XSharedPreferences（NSP），禁止在模块自身导出 `ContentProvider` 或引入会导致模块开机自启、后台被拉起的组件。
+- 界面图标统一选用 Google 官方 Material Symbols（`google/material-design-icons`）矢量原件，不手绘或编辑 `pathData`。
+- 文案禁止出现“HyperOS”，一律表述为“MIUI”。
+- 代码注释使用中文，宿主与功能称谓与开发文档一致（主题壁纸 / 智能助理 / 系统桌面 / system_server / 小组件）；Hook 点注释注明开发文档章节号（如 `6.1 #5`、`8.3`）。
 
 ## 版本与 Git
 
-- 除非用户明确要求，不修改 `versionCode` / `versionName`
-- 完成修改后主动暂存本次会话实际改动的文件：仅使用显式路径，禁止 `git add -A` / `git add .`
-- 除非用户明确要求，不创建提交
-- 提交消息统一中文，建议格式 `类型: 简述`（功能 / 修复 / 文档 / 构建），首行保持一行
-- `push` / `reset --hard` / `rebase` / 删分支等操作需用户明示
+- 除非用户明确要求，不修改 `versionCode` 与 `versionName`。
+- 完成修改后主动暂存本次实际改动的文件，使用显式路径（避免 `git add -A` / `git add .`）。
+- 除非用户明确要求，不创建提交；`push`、`reset --hard`、`rebase`、删分支等操作须经用户明示。

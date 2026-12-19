@@ -1,35 +1,105 @@
 package me.purainity.miuithemeextension.config
 
+import android.annotation.SuppressLint
 import android.content.Context
-import androidx.core.net.toUri
 
-/** 配置跨进程契约：配置读取 URI 与作用域宿主集合 */
-object ConfigContract {
-    const val AUTHORITY = "me.purainity.miuithemeextension.config"
-    // 宿主经 ContentResolver 查询的只读配置入口
-    val CONFIG_URI = "content://$AUTHORITY/config".toUri()
-    // 作用域内四个宿主进程：主题壁纸、智能助理、系统桌面与 system_server
-    val HOSTS = setOf("com.android.thememanager", "com.miui.personalassistant", "com.miui.home", "android")
-}
-
-/** 配置存储（写入侧）：设备保护存储的 SharedPreferences，写入递增 revision 并 notifyChange 广播变更 */
+/**
+ * UI 侧配置客户端（8.6）：
+ * 主写入与读取通道为 system_server 配置桥（content://settings），同时在本地保留 SharedPreferences
+ * 作为未激活态与旧版本升级迁移的副本。
+ */
 class ConfigStore(context: Context) {
-    // 设备保护存储（Direct Boot 可用）：provider 为 directBootAware，开机未解锁阶段也能读到配置
-    private val storage = context.createDeviceProtectedStorageContext()
-    private val preferences = storage.getSharedPreferences("module_settings", Context.MODE_PRIVATE)
-    /** 读取当前配置快照（revision 与各开关值） */
-    fun read(): ModuleConfig = ModuleConfig(preferences.getLong("revision", 0),
-        Setting.entries.associateWith { preferences.getBoolean(it.key, it.defaultValue) })
+    data class SyncResult(val config: ModuleConfig, val bridgeReady: Boolean)
 
-    /** 写入单个开关：值变化时 revision+1 并 notifyChange；值未变化直接视为成功 */
-    fun write(setting: Setting, value: Boolean): Boolean = synchronized(LOCK) {
-        if (preferences.getBoolean(setting.key, setting.defaultValue) == value) return true
-        val revision = preferences.getLong("revision", 0) + 1
-        val saved = preferences.edit().putBoolean(setting.key, value).putLong("revision", revision).commit()
-        if (saved) {
-            storage.contentResolver.notifyChange(ConfigContract.CONFIG_URI, null)
+    private val appContext = context.applicationContext ?: context
+    private val storage = appContext.createDeviceProtectedStorageContext()
+    private val prefs = storage.getSharedPreferences("module_settings", Context.MODE_PRIVATE)
+
+    fun readLocal(): ModuleConfig = synchronized(LOCK) {
+        val version = prefs.getLong(ConfigBridgeContract.KEY_REVISION, 0L).coerceAtLeast(0L)
+        val values = Setting.entries.associateWith { prefs.getBoolean(it.key, it.defaultValue) }
+        ModuleConfig(version, values)
+    }
+
+    @SuppressLint("UseKtx")
+    private fun writeLocal(config: ModuleConfig): Boolean = synchronized(LOCK) {
+        prefs.edit().apply {
+            putLong(ConfigBridgeContract.KEY_REVISION, config.version)
+            Setting.entries.forEach { putBoolean(it.key, config[it]) }
+        }.commit()
+    }
+
+    /**
+     * 打开配置界面时与 system_server 同步：
+     * - 桥未就绪：返回本地备份；
+     * - 服务端尚无持久化记录（version == 0）但本地已有旧配置：自动迁移推送到 system_server；
+     * - 其余情况以 system_server 为准并镜像写回本地。
+     */
+    fun syncOnOpen(): SyncResult = synchronized(LOCK) {
+        val remote = queryBridge() ?: return SyncResult(readLocal(), bridgeReady = false)
+        if (remote.version == 0L) {
+            val local = readLocal()
+            if (local.version > 0L) {
+                val pushed = pushToBridge(local)
+                if (pushed != null) {
+                    writeLocal(pushed)
+                    return SyncResult(pushed, bridgeReady = true)
+                }
+            }
+            return SyncResult(remote, bridgeReady = true)
         }
-        saved
+        if (readLocal() != remote) writeLocal(remote)
+        SyncResult(remote, bridgeReady = true)
+    }
+
+    fun read(): ModuleConfig = synchronized(LOCK) {
+        val remote = queryBridge()
+        if (remote != null) {
+            if (remote.version > 0L && readLocal() != remote) writeLocal(remote)
+            remote
+        } else {
+            readLocal()
+        }
+    }
+
+    /** 更新单个开关：配置桥就绪时同步写入 system_server 并镜像本地，未就绪时仅写入本地待激活后同步 */
+    fun write(setting: Setting, value: Boolean): Boolean = synchronized(LOCK) {
+        val remote = queryBridge()
+        val current = remote ?: readLocal()
+        if (current[setting] == value) return true
+        val nextVersion = maxOf(current.version, readLocal().version) + 1L
+        val updated = current.withValue(setting, value, nextVersion)
+        if (remote != null) {
+            val committed = pushToBridge(updated) ?: return false
+            writeLocal(committed)
+            true
+        } else {
+            writeLocal(updated)
+        }
+    }
+
+    private fun queryBridge(): ModuleConfig? = try {
+        val reply = appContext.contentResolver.call(
+            ConfigBridgeContract.settingsUri(),
+            ConfigBridgeContract.METHOD,
+            ConfigBridgeContract.ACTION_GET,
+            null,
+        )
+        ConfigBridgeContract.fromReplyBundle(reply)
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun pushToBridge(config: ModuleConfig): ModuleConfig? = try {
+        val reply = appContext.contentResolver.call(
+            ConfigBridgeContract.settingsUri(),
+            ConfigBridgeContract.METHOD,
+            ConfigBridgeContract.ACTION_SET,
+            ConfigBridgeContract.toBundle(config),
+        )
+        ConfigBridgeContract.fromReplyBundle(reply)
+    } catch (_: Exception) {
+        null
     }
 
     private companion object {
